@@ -1,0 +1,113 @@
+# syntax=docker/dockerfile:1.7
+# Build Countly Community Edition from editable source with cached npm/plugin layers.
+# Base digest matches upstream Dockerfile-api / Dockerfile-frontend (Node.js 26 on Debian trixie-slim).
+
+FROM node:26-trixie-slim@sha256:36793bcbb160a6a16cede1e62b93f84e26b78a972a8a4c0b879c1c12f22761ec AS deps
+
+ENV NODE_OPTIONS="--max-old-space-size=2048 --no-node-snapshot" \
+    npm_config_allow_git=root \
+    npm_config_dangerously_allow_all_scripts=true \
+    PUPPETEER_SKIP_DOWNLOAD=true
+
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get update && \
+    apt-get install -y --no-install-recommends \
+        curl git make gcc g++ python3 python3-setuptools ca-certificates
+
+RUN --mount=type=cache,target=/root/.npm \
+    HOME=/tmp npm install -g npm@11.19.0
+
+WORKDIR /deps
+
+# Root package metadata + local file: packages referenced by package.json
+COPY package.json package-lock.json ./
+COPY api/utils/bunyan-compat ./api/utils/bunyan-compat
+COPY api/utils/countly-request ./api/utils/countly-request
+
+RUN --mount=type=cache,target=/root/.npm \
+    HOME=/tmp npm ci --fetch-retries=5 --fetch-retry-maxtimeout=120000 && \
+    HOME=/tmp npm_config_build_from_source=true npm install --no-save argon2 && \
+    npm remove -y --no-save mocha should supertest puppeteer
+
+# Cache plugin npm dependencies separately from plugin source files
+COPY plugins/hooks/package*.json ./plugins/hooks/
+COPY plugins/push/package*.json ./plugins/push/
+COPY plugins/recaptcha/package*.json ./plugins/recaptcha/
+COPY plugins/sources/package*.json ./plugins/sources/
+COPY plugins/system-utility/package*.json ./plugins/system-utility/
+COPY plugins/two-factor-auth/package*.json ./plugins/two-factor-auth/
+COPY plugins/web/package*.json ./plugins/web/
+
+RUN --mount=type=cache,target=/root/.npm \
+    for d in plugins/hooks plugins/push plugins/recaptcha plugins/sources plugins/system-utility plugins/two-factor-auth plugins/web; do \
+      (cd "$d" && HOME=/tmp npm install --fetch-retries=5 --fetch-retry-maxtimeout=120000); \
+    done
+
+
+FROM deps AS builder
+
+ARG COUNTLY_PLUGINS=mobile,web,desktop,plugins,density,locale,browser,sources,views,logger,systemlogs,populator,reports,crashes,push,star-rating,slipping-away-users,compare,server-stats,dbviewer,times-of-day,compliance-hub,alerts,onboarding,consolidate,remote-config,hooks,dashboards,sdk,data-manager,guides
+
+ENV COUNTLY_CONTAINER="frontend" \
+    COUNTLY_DEFAULT_PLUGINS="${COUNTLY_PLUGINS}"
+
+WORKDIR /opt/countly
+COPY . .
+
+# Reuse cached root, local-package, and plugin node_modules without busting deps cache on source edits
+RUN cp -a /deps/node_modules /opt/countly/node_modules && \
+    if [ -d /deps/api/utils/countly-request/node_modules ]; then \
+      cp -a /deps/api/utils/countly-request/node_modules /opt/countly/api/utils/countly-request/node_modules; \
+    fi && \
+    for d in plugins/hooks plugins/push plugins/recaptcha plugins/sources plugins/system-utility plugins/two-factor-auth plugins/web; do \
+      if [ -d "/deps/$d/node_modules" ]; then \
+        cp -a "/deps/$d/node_modules" "/opt/countly/$d/node_modules"; \
+      fi; \
+    done && \
+    ./bin/docker/modify.sh && \
+    cp -n ./api/config.sample.js ./api/config.js && \
+    cp -n ./frontend/express/config.sample.js ./frontend/express/config.js && \
+    cp -n ./frontend/express/public/javascripts/countly/countly.config.sample.js ./frontend/express/public/javascripts/countly/countly.config.js && \
+    bash /opt/countly/bin/scripts/detect.init.sh && \
+    countly update sdk-web && \
+    node -e 'const fs=require("fs"),path=require("path");const dirs=fs.readdirSync("/opt/countly/plugins",{withFileTypes:true}).filter(d=>d.isDirectory()).map(d=>d.name);fs.writeFileSync("/opt/countly/plugins/plugins.json",JSON.stringify(dirs));' && \
+    npx grunt dist-all && \
+    rm -f /opt/countly/plugins/plugins.json && \
+    rm -rf /opt/countly/test /tmp/* /var/tmp/* && \
+    chown -R 1001:0 /opt/countly && \
+    chmod -R g=u /opt/countly
+
+
+FROM node:26-trixie-slim@sha256:36793bcbb160a6a16cede1e62b93f84e26b78a972a8a4c0b879c1c12f22761ec AS runtime
+
+ARG COUNTLY_PLUGINS=mobile,web,desktop,plugins,density,locale,browser,sources,views,logger,systemlogs,populator,reports,crashes,push,star-rating,slipping-away-users,compare,server-stats,dbviewer,times-of-day,compliance-hub,alerts,onboarding,consolidate,remote-config,hooks,dashboards,sdk,data-manager,guides
+
+ENV COUNTLY_CONTAINER="api" \
+    COUNTLY_DEFAULT_PLUGINS="${COUNTLY_PLUGINS}" \
+    COUNTLY_CONFIG_API_API_WORKERS="1" \
+    COUNTLY_CONFIG_API_API_HOST="0.0.0.0" \
+    COUNTLY_CONFIG_FRONTEND_WEB_HOST="0.0.0.0" \
+    NODE_OPTIONS="--max-old-space-size=2048 --no-node-snapshot" \
+    HOME=/tmp
+
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get update && \
+    apt-get install -y --no-install-recommends \
+        tini curl procps iputils-ping net-tools ca-certificates xz-utils && \
+    echo "Etc/UTC" > /etc/timezone
+
+WORKDIR /opt/countly
+COPY --from=builder /usr/local/lib/node_modules /usr/local/lib/node_modules
+COPY --from=builder /opt/countly /opt/countly
+
+RUN ln -sf /opt/countly/bin/commands/countly.sh /usr/bin/countly && \
+    chown 1001:0 /opt/countly && chmod g=u /opt/countly && \
+    mkdir -p /.npm && chown -R 1001:0 /.npm && chmod -R g=u /.npm
+
+EXPOSE 3001 6001
+USER 1001:0
+
+ENTRYPOINT ["/usr/bin/tini", "-v", "--"]
+CMD ["/opt/countly/bin/docker/cmd.sh"]

@@ -1,0 +1,256 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+COMPOSE_FILE="${SCRIPT_DIR}/docker-compose.tester-env.yml"
+DOCKERFILE="${SCRIPT_DIR}/Dockerfile.tester-env"
+
+DEFAULT_PORT="8135"
+ADMIN_NAME="${COUNTLY_ADMIN_NAME:-Tester Admin}"
+ADMIN_EMAIL="${COUNTLY_ADMIN_EMAIL:-tester@example.com}"
+ADMIN_USERNAME="${COUNTLY_ADMIN_USERNAME:-tester@example.com}"
+ADMIN_PASSWORD="${COUNTLY_ADMIN_PASSWORD:-TesterPass123!}"
+
+# IMAGE_TAG is set by scripts/rl-env to a content-addressed tag; never bake RUN_ID into it.
+IMAGE_NAME="${IMAGE_TAG:-tester-env-countly-community-edition:dev}"
+RUN_ID="${RUN_ID:-}"
+PORT="${PORT:-${DEFAULT_PORT}}"
+
+COMMAND=""
+PASS_ARGS=()
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --run-id)
+            RUN_ID="${2:?--run-id requires a value}"
+            shift 2
+            ;;
+        --run-id=*)
+            RUN_ID="${1#*=}"
+            shift
+            ;;
+        --port)
+            PORT="${2:?--port requires a value}"
+            shift 2
+            ;;
+        --port=*)
+            PORT="${1#*=}"
+            shift
+            ;;
+        -h|--help)
+            COMMAND="help"
+            shift
+            ;;
+        *)
+            if [ -z "$COMMAND" ]; then
+                COMMAND="$1"
+            else
+                PASS_ARGS+=("$1")
+            fi
+            shift
+            ;;
+    esac
+done
+
+COMMAND="${COMMAND:-help}"
+
+SAFE_RUN_ID="$(printf '%s' "${RUN_ID:-default}" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9._-]/-/g; s/^-*//; s/-*$//')"
+SAFE_RUN_ID="${SAFE_RUN_ID:-default}"
+if [ -n "${RUN_ID}" ] && [ "${RUN_ID}" != "default" ]; then
+    COMPOSE_PROJECT="tester-env-countly-ce-${SAFE_RUN_ID}"
+else
+    COMPOSE_PROJECT="tester-env-countly-ce"
+fi
+
+BASE_URL="${BASE_URL:-${TESTER_ENV_BROWSER_ORIGIN:-http://localhost:${PORT}}}"
+BASE_URL="${BASE_URL%/}"
+COUNTLY_CONFIG_PROTOCOL="${BASE_URL%%://*}"
+COUNTLY_CONFIG_HOSTNAME="${BASE_URL#*://}"
+COUNTLY_CONFIG_HOSTNAME="${COUNTLY_CONFIG_HOSTNAME%%/*}"
+LOCAL_URL="http://localhost:${PORT}"
+
+export IMAGE_NAME PORT
+export TESTER_ENV_RUN_ID="${RUN_ID:-default}"
+export COUNTLY_CONFIG_PROTOCOL COUNTLY_CONFIG_HOSTNAME
+
+compose() {
+    docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" "$@"
+}
+
+extract_csrf() {
+    local html="$1"
+    printf '%s' "$html" | sed -n 's/.*value="\([^"]*\)"[^>]*name="_csrf".*/\1/p; s/.*name="_csrf"[^>]*value="\([^"]*\)".*/\1/p' | head -n 1
+}
+
+wait_for_http() {
+    local deadline=$((SECONDS + 240))
+    echo "==> Waiting for Countly API and Frontend at ${LOCAL_URL}..."
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        local api_code fe_code
+        api_code="$(curl -sS -o /dev/null -w '%{http_code}' "${LOCAL_URL}/o/ping" 2>/dev/null || echo 000)"
+        fe_code="$(curl -sS -o /dev/null -w '%{http_code}' "${LOCAL_URL}/ping" 2>/dev/null || echo 000)"
+        if [ "$api_code" = "200" ] && [ "$fe_code" = "200" ]; then
+            echo "==> Countly API (/o/ping=200) and Frontend (/ping=200) are ready."
+            return 0
+        fi
+        sleep 2
+    done
+    echo "==> ERROR: Timed out waiting for Countly at ${LOCAL_URL}" >&2
+    compose ps >&2 || true
+    compose logs --tail=60 countly-api countly-frontend nginx >&2 || true
+    return 1
+}
+
+ensure_admin() {
+    local login_code
+    login_code="$(curl -sS -o /dev/null -w '%{http_code}' "${LOCAL_URL}/login" || echo 000)"
+    if [ "$login_code" = "200" ]; then
+        echo "==> Admin already configured (GET /login returned 200)."
+        return 0
+    fi
+
+    echo "==> Running first-run /setup for deterministic admin (${ADMIN_EMAIL})..."
+    local cookie_jar attempt setup_html csrf post_out http_code redir_url
+    cookie_jar="$(mktemp "${SCRIPT_DIR}/.tester-env-cookies.XXXXXX")"
+    trap 'rm -f "${cookie_jar:-}"' RETURN
+
+    for attempt in $(seq 1 15); do
+        : > "$cookie_jar"
+        setup_html="$(curl -sS -c "$cookie_jar" -b "$cookie_jar" "${LOCAL_URL}/setup")"
+        csrf="$(extract_csrf "$setup_html")"
+        if [ -z "$csrf" ]; then
+            login_code="$(curl -sS -o /dev/null -w '%{http_code}' "${LOCAL_URL}/login" || echo 000)"
+            if [ "$login_code" = "200" ]; then
+                echo "==> Admin already configured (GET /login returned 200)."
+                return 0
+            fi
+            sleep 2
+            continue
+        fi
+
+        post_out="$(curl -sS -o /dev/null -w '%{http_code} %{redirect_url}' \
+            -c "$cookie_jar" -b "$cookie_jar" \
+            -X POST "${LOCAL_URL}/setup" \
+            --data-urlencode "full_name=${ADMIN_NAME}" \
+            --data-urlencode "email=${ADMIN_EMAIL}" \
+            --data-urlencode "username=${ADMIN_USERNAME}" \
+            --data-urlencode "password=${ADMIN_PASSWORD}" \
+            --data-urlencode "confirm_password=${ADMIN_PASSWORD}" \
+            --data-urlencode "lang=en" \
+            --data-urlencode "_csrf=${csrf}")"
+        http_code="${post_out%% *}"
+        redir_url="${post_out#* }"
+        if [ "$http_code" = "302" ] && { [[ "$redir_url" == */dashboard* ]] || [[ "$redir_url" == */login* ]]; }; then
+            echo "==> Admin setup completed (HTTP ${http_code} -> ${redir_url})."
+            return 0
+        fi
+        echo "==> Setup attempt ${attempt} returned HTTP ${http_code}, retrying..."
+        sleep 2
+    done
+
+    echo "==> ERROR: Failed to complete /setup after retries." >&2
+    return 1
+}
+
+cmd_deploy() {
+    echo "==> Building image ${IMAGE_NAME} from ${SCRIPT_DIR}..."
+    DOCKER_BUILDKIT=1 docker build \
+        -t "${IMAGE_NAME}" \
+        -f "${DOCKERFILE}" \
+        "${SCRIPT_DIR}"
+
+    echo "==> Starting Countly stack (project=${COMPOSE_PROJECT}, port=${PORT})..."
+    compose up -d --no-build
+
+    wait_for_http
+    ensure_admin
+
+    echo "==> Countly Community Edition deployed at ${LOCAL_URL}/"
+    echo "==> Credentials: ${ADMIN_EMAIL} / ${ADMIN_PASSWORD}"
+}
+
+cmd_seed() {
+    wait_for_http
+    ensure_admin
+    echo "==> Seeding deterministic Countly workspace (project=${COMPOSE_PROJECT}, url=${LOCAL_URL})..."
+    python3 "${SCRIPT_DIR}/tester-env-seed.py" \
+        --url "${LOCAL_URL}" \
+        --compose-project "${COMPOSE_PROJECT}" \
+        --compose-file "${COMPOSE_FILE}" \
+        --admin-email "${ADMIN_EMAIL}" \
+        --admin-password "${ADMIN_PASSWORD}"
+}
+
+cmd_verify() {
+    wait_for_http
+    python3 "${SCRIPT_DIR}/tester-env-verify.py" \
+        --url "${LOCAL_URL}" \
+        --admin-email "${ADMIN_EMAIL}" \
+        --admin-password "${ADMIN_PASSWORD}"
+}
+
+cmd_reset() {
+    echo "==> Resetting Countly stack (project=${COMPOSE_PROJECT}, removing containers + volumes, keeping image ${IMAGE_NAME})..."
+    compose down -v --remove-orphans
+    echo "==> Reset complete."
+}
+
+cmd_stop() {
+    echo "==> Stopping Countly stack (project=${COMPOSE_PROJECT})..."
+    compose stop
+}
+
+cmd_status() {
+    compose ps
+    local code
+    code="$(curl -sS -o /dev/null -w '%{http_code}' "${LOCAL_URL}/ping" 2>/dev/null || echo 000)"
+    echo "==> Endpoint ${LOCAL_URL}/ping -> HTTP ${code} (project=${COMPOSE_PROJECT}, image=${IMAGE_NAME})"
+}
+
+cmd_logs() {
+    if [ ${#PASS_ARGS[@]} -gt 0 ]; then
+        compose logs --tail=200 "${PASS_ARGS[@]}"
+    else
+        compose logs --tail=200
+    fi
+}
+
+cmd_help() {
+    cat <<EOF
+Usage: $(basename "$0") <command> [--run-id ID] [--port PORT]
+
+Commands:
+  deploy    Build image from editable source, start Compose stack, create admin user
+  seed      Populate deterministic apps, analytics traffic, dashboard, alerts, remote-config, and member
+  verify    Assert login, dashboard, and seeded apps/metrics/views/events/plugins via API
+  reset     Stop and remove containers + volumes (keeps image)
+  stop      Stop containers (preserves volumes)
+  status    Show container status and endpoint health
+  logs      Show container logs (supports extra compose logs flags/services)
+  help      Show this help message
+
+Environment:
+  IMAGE_TAG                   Content-addressed image tag (default: tester-env-countly-community-edition:dev)
+  RUN_ID                      Isolates Compose project, containers, and volumes (never image tag)
+  PORT                        Host port for Nginx proxy (default: ${DEFAULT_PORT})
+  TESTER_ENV_BROWSER_ORIGIN   Browser-visible origin (e.g. http://172.17.0.1:${DEFAULT_PORT})
+  COUNTLY_ADMIN_EMAIL         Admin email (default: ${ADMIN_EMAIL})
+  COUNTLY_ADMIN_PASSWORD      Admin password (default: ${ADMIN_PASSWORD})
+EOF
+}
+
+case "$COMMAND" in
+    deploy) cmd_deploy ;;
+    seed)   cmd_seed ;;
+    verify) cmd_verify ;;
+    reset)  cmd_reset ;;
+    stop)   cmd_stop ;;
+    status) cmd_status ;;
+    logs)   cmd_logs ;;
+    help)   cmd_help ;;
+    *)
+        echo "Unknown command: $COMMAND" >&2
+        cmd_help >&2
+        exit 2
+        ;;
+esac
